@@ -3,7 +3,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from airilyio import ApiError, Client
+from airilyio import ApiError, Client, Retirement, RetirementRequest
 
 ID = "ins_" + "a" * 32
 ATTEMPT = "01978776-b7b8-742d-b428-cfbfcbe0fb7a"
@@ -18,6 +18,15 @@ INSTANCE = dict(
 )
 OPERATION = {"id": "op_1", "instance_id": ID, "status": "queued", "created_at": "2026-01-01T00:00:00Z"}
 EXAMPLE = "example-only"
+RETIREMENT: Retirement = {
+    "instance_id": ID,
+    "revision": 0,
+    "deletion_protected": False,
+    "state": "active",
+    "can_cancel": False,
+    "grace_seconds": 259200,
+    "can_manage": True,
+}
 
 
 class ClientTest(unittest.TestCase):
@@ -110,6 +119,95 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.calls[1][0], "POST")
         self.assertEqual(self.calls[1][2]["Idempotency-Key"], "same-key")
         self.assertEqual(json.loads(self.calls[1][3]), INPUT)
+
+    def test_retirement(self):
+        path = f"/api/v1/accounts/acct/instances/{ID}/retirement"
+        self.replies.append((200, {"data": RETIREMENT}))
+        status = self.client.get_instance_retirement("acct", ID)
+        self.assertEqual(status, RETIREMENT)
+        self.assertEqual(self.calls[0][:2], ("GET", path))
+        self.assertIsNone(self.calls[0][2]["Idempotency-Key"])
+        for action in ("protect", "unprotect", "schedule", "cancel"):
+            request: RetirementRequest = {"action": action, "revision": status["revision"]}
+            if action in ("unprotect", "schedule"):
+                request["confirmation"] = ID
+            current = dict(RETIREMENT, revision=status["revision"] + 1, deletion_protected=action == "protect")
+            if action == "schedule":
+                current.update(state="scheduled", can_cancel=True, due_at="2026-01-04T00:00:00.123456Z")
+            self.replies.append((200, {"data": current}))
+            key = f"job-{action}"
+            status = self.client.change_instance_retirement("acct", ID, request, key)
+            self.assertEqual(status, current)
+            method, target, headers, body = self.calls[-1]
+            self.assertEqual((method, target), ("POST", path))
+            self.assertEqual(headers["Idempotency-Key"], key)
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertEqual(json.loads(body), request)
+
+    def test_retirement_validation(self):
+        valid = {"action": "protect", "revision": 0}
+        for request in [
+            {},
+            {"action": "protect"},
+            dict(valid, action="delete"),
+            dict(valid, confirmation=ID),
+            dict(valid, action="cancel", confirmation=None),
+            dict(valid, action="schedule"),
+            dict(valid, action="unprotect", confirmation="ins_" + "b" * 32),
+            dict(valid, revision=-1),
+            dict(valid, revision=True),
+            dict(valid, revision=2**63),
+            dict(valid, account_id="other"),
+        ]:
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                self.client.change_instance_retirement("acct", ID, request, "key")
+        with self.assertRaises(ValueError):
+            self.client.get_instance_retirement("acct", ID + "/other")
+        with self.assertRaises(ValueError):
+            self.client.change_instance_retirement("acct", ID, valid, "BAD")
+        self.assertFalse(self.calls)
+
+    def test_retirement_reconciliation(self):
+        request = {"action": "schedule", "confirmation": ID, "revision": 0}
+        self.replies.extend(
+            [
+                (409, {"error": {"code": "RETIREMENT_CONFLICT"}}),
+                (503, {"error": {"code": "UNAVAILABLE"}}),
+                (200, {"data": dict(RETIREMENT, instance_id="ins_" + "b" * 32)}),
+                (200, {"data": dict(RETIREMENT, revision=2)}),
+            ]
+        )
+        for code, uncertain in (
+            ("RETIREMENT_CONFLICT", False),
+            ("UNAVAILABLE", True),
+            ("INVALID_RESPONSE", True),
+        ):
+            with self.assertRaises(ApiError) as failure:
+                self.client.change_instance_retirement("acct", ID, request, "stored-key")
+            self.assertEqual(failure.exception.code, code)
+            self.assertEqual(failure.exception.uncertain, uncertain)
+        status = self.client.change_instance_retirement("acct", ID, request, "stored-key")
+        self.assertEqual(status["revision"], 2)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len({(c[2]["Idempotency-Key"], c[3]) for c in self.calls}), 1)
+
+    def test_retirement_invalid_response(self):
+        for fields in [
+            {"state": "unknown"},
+            {"revision": False},
+            {"can_cancel": 1},
+            {"can_manage": "false"},
+            {"deletion_protected": None},
+            {"grace_seconds": 3599},
+            {"due_at": "invalid"},
+            {"activation_deadline": "2026-02-30T12:00:00Z"},
+            {"retired_at": "2026-12-01T02:00:00"},
+        ]:
+            self.replies.append((200, {"data": {**RETIREMENT, **fields}}))
+            with self.subTest(fields=fields), self.assertRaises(ApiError) as failure:
+                self.client.get_instance_retirement("acct", ID)
+            self.assertEqual(failure.exception.code, "INVALID_RESPONSE")
+            self.assertFalse(failure.exception.uncertain)
 
     def test_binding(self):
         origin = "https://team.example.com"

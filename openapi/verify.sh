@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-revision=f1471bba89d9a1821dc549cc1fdaa1f138934ab9
+revision=c8a3a8b5015e4d4a72b702f71d7910e2f2cc5ba9
 cd "$(dirname "$0")"
 curl --fail --silent --show-error --retry 2 --max-time 30 \
   "https://raw.githubusercontent.com/airilyio/airilyio/$revision/openapi.yaml" \

@@ -6,10 +6,11 @@ import http.client
 import json
 import re
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any, Literal, NotRequired, TypedDict, cast
 from urllib.parse import SplitResult, urlencode, urlsplit
 
-__all__ = ["Client", "ApiError", "InstanceRequest"]
+__all__ = ["Client", "ApiError", "InstanceRequest", "RetirementRequest", "Retirement"]
 
 _IDENTIFIER = r"[a-z0-9][a-z0-9_-]{0,95}"
 _ALLOCATION = r"ins_[a-f0-9]{32}"
@@ -28,6 +29,7 @@ _ERROR_CODES = frozenset(
         "UNAUTHENTICATED",
         "NOT_FOUND",
         "IDEMPOTENCY_CONFLICT",
+        "RETIREMENT_CONFLICT",
         "ORGANIZATION_BINDING_CONFLICT",
         "OFFERING_UNAVAILABLE",
         "PERSONAL_ALREADY_ALLOCATED",
@@ -44,6 +46,25 @@ class InstanceRequest(TypedDict):
     name: str
     region: str
     availability_zone: NotRequired[str | None]
+
+
+class RetirementRequest(TypedDict):
+    action: Literal["protect", "unprotect", "schedule", "cancel"]
+    revision: int
+    confirmation: NotRequired[str]
+
+
+class Retirement(TypedDict):
+    instance_id: str
+    revision: int
+    deletion_protected: bool
+    state: Literal["active", "scheduled", "review", "retired"]
+    due_at: NotRequired[str]
+    activation_deadline: NotRequired[str]
+    can_cancel: bool
+    retired_at: NotRequired[str]
+    grace_seconds: int
+    can_manage: bool
 
 
 class ApiError(Exception):
@@ -67,8 +88,8 @@ def _account(account_id: str) -> str:
     return "/" + _check(account_id, _IDENTIFIER, "account ID")
 
 
-def _team(account_id: str, instance_id: str) -> str:
-    return _account(account_id) + "/instances/" + _check(instance_id, _INSTANCE, "allocation ID")
+def _instance_path(account_id: str, instance_id: str) -> str:
+    return _account(account_id) + "/instances/" + _check(instance_id, _INSTANCE, "instance ID")
 
 
 def _query(limit: int | None, after: str | None, cursor: str = _IDENTIFIER, **filters: str | None) -> str:
@@ -127,6 +148,22 @@ def _creation(data: InstanceRequest) -> bytes:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def _revision(value: object) -> bool:
+    return type(value) is int and 0 <= value < 2**63
+
+
+def _retirement_change(data: RetirementRequest, instance_id: str) -> bytes:
+    if not isinstance(data, dict) or data.keys() - {"action", "revision", "confirmation"}:
+        raise ValueError("Invalid retirement request")
+    action = data.get("action")
+    if action not in ("protect", "unprotect", "schedule", "cancel") or not _revision(data.get("revision")):
+        raise ValueError("Invalid retirement action or revision")
+    expected = instance_id if action in ("unprotect", "schedule") else ""
+    if data.get("confirmation", "") != expected:
+        raise ValueError("Invalid retirement confirmation")
+    return json.dumps(data, separators=(",", ":")).encode()
+
+
 def _response(response: http.client.HTTPResponse) -> dict[str, Any]:
     if response.getheader("Content-Type", "").split(";")[0].strip().lower() != "application/json":
         raise ValueError
@@ -161,6 +198,29 @@ def _instance(item: Any, account_id: str) -> bool:
         )
         and item.get("account_id") == account_id
         and re.fullmatch(_INSTANCE, item["id"]) is not None
+    )
+
+
+def _retirement(item: _Record, instance_id: str) -> bool:
+    for field in ("due_at", "activation_deadline", "retired_at"):
+        if field in item:
+            value = item[field]
+            if not isinstance(value, str) or not re.fullmatch(
+                r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", value, re.ASCII
+            ):
+                return False
+            try:
+                datetime.fromisoformat(value)
+            except ValueError:
+                return False
+    grace = item.get("grace_seconds")
+    return (
+        item.get("instance_id") == instance_id
+        and _revision(item.get("revision"))
+        and item.get("state") in ("active", "scheduled", "review", "retired")
+        and type(grace) is int
+        and 3600 <= grace <= 31536000
+        and all(type(item.get(k)) is bool for k in ("deletion_protected", "can_cancel", "can_manage"))
     )
 
 
@@ -295,7 +355,7 @@ class Client:
         )
 
     def get_instance(self, account_id: str, instance_id: str) -> _Record:
-        path = _account(account_id) + "/instances/" + _check(instance_id, _INSTANCE, "instance ID")
+        path = _instance_path(account_id, instance_id)
         return cast(
             _Record,
             self._request(
@@ -320,6 +380,31 @@ class Client:
                 body=_creation(request),
                 key=_check(idempotency_key, _IDENTIFIER, "idempotency key"),
                 statuses=(202,),
+            ),
+        )
+
+    def get_instance_retirement(self, account_id: str, instance_id: str) -> Retirement:
+        """Read hosted Personal deletion protection, deadlines and current authority."""
+        return cast(
+            Retirement,
+            self._request(
+                _instance_path(account_id, instance_id) + "/retirement",
+                lambda d, _: _retirement(d, instance_id),
+            ),
+        )
+
+    def change_instance_retirement(
+        self, account_id: str, instance_id: str, request: RetirementRequest, idempotency_key: str
+    ) -> Retirement:
+        """Change protection or retirement. Confirm unprotect and schedule with the exact instance ID."""
+        return cast(
+            Retirement,
+            self._request(
+                _instance_path(account_id, instance_id) + "/retirement",
+                lambda d, _: _retirement(d, instance_id),
+                post=True,
+                body=_retirement_change(request, instance_id),
+                key=_check(idempotency_key, _IDENTIFIER, "idempotency key"),
             ),
         )
 
@@ -390,7 +475,7 @@ class Client:
         instance_id: str,
         idempotency_key: str,
     ) -> _Record:
-        path = _team(account_id, instance_id) + "/organization-bindings"
+        path = _instance_path(account_id, instance_id) + "/organization-bindings"
         return cast(
             _Record,
             self._request(
@@ -415,7 +500,7 @@ class Client:
         attempt_id: str,
     ) -> _Record:
         path = (
-            _team(account_id, instance_id)
+            _instance_path(account_id, instance_id)
             + "/organization-bindings/"
             + _check(attempt_id, _ATTEMPT, "attempt ID")
         )
@@ -429,7 +514,7 @@ class Client:
 
     def get_team_organization_binding(self, account_id: str, instance_id: str) -> _Record | None:
         return self._request(
-            _team(account_id, instance_id) + "/organization-binding",
+            _instance_path(account_id, instance_id) + "/organization-binding",
             lambda d, _: _binding(d, account_id, instance_id),
             nullable=True,
         )
