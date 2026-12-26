@@ -246,7 +246,8 @@ def _origin(origin: str) -> SplitResult:
 
 def _valid_origin(value: Any) -> bool:
     try:
-        return not _origin(value).path
+        origin = _origin(value)
+        return origin.scheme == "https" and not origin.path
     except ValueError:
         return False
 
@@ -486,7 +487,7 @@ class Client:
                 and _valid_origin(d["cloud_origin"])
                 and _valid_origin(d["deployment_origin"])
                 and bool(re.fullmatch(_ATTEMPT, d["id"]))
-                and d.get("console_url") == d["deployment_origin"] + "/bind-team#" + d["id"],
+                and d.get("console_url") == d["cloud_origin"] + "/scoplen/instances/" + instance_id,
                 post=True,
                 key=_check(idempotency_key, _IDENTIFIER, "idempotency key"),
                 statuses=(201,),

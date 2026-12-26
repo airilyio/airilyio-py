@@ -24,7 +24,9 @@ print(len(page["accounts"]))
 
 Pass an explicitly selected account ID to `list_instances`, `get_instance`, `get_operation`, `list_usage_events` or `get_billing_ledger`. The ledger is for isolated test billing only. Methods return the response's `data` directly. Return the previous `next_cursor` as `after` with identical filters. The usage filter `from_` maps to `from`. Amounts and quantities are decimal strings.
 
-Only call `create_instance(account_id, request, idempotency_key)` or `start_team_organization_binding(account_id, instance_id, idempotency_key)` after approval. Persist a lowercase key before submitting. Instance creation returns an operation receipt. Verify its status. Give the binding link privately to the authorized owner. `complete_team_organization_binding(account_id, instance_id, attempt_id)` can return `{"status": "pending"}`. Check `get_team_organization_binding` for the recorded association.
+Only call `create_instance(account_id, request, idempotency_key)` or `start_team_organization_binding(account_id, instance_id, idempotency_key)` after approval. Persist a lowercase key before submitting. Instance creation returns an operation receipt. Verify its status.
+
+Use the current source for hosted Team binding. The v0.1.0 wheel expects the older link format. Give the returned `console_url` privately to the authorized owner to open the Team instance in the airily.io Console. `complete_team_organization_binding(account_id, instance_id, attempt_id)` can return `{"status": "pending"}`. Check `get_team_organization_binding` for the recorded association.
 
 ## Hosted Scoplen Personal retirement
 

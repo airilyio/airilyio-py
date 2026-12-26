@@ -204,10 +204,11 @@ class ClientTest(unittest.TestCase):
             {"retired_at": "2026-12-01T02:00:00"},
         ]:
             self.replies.append((200, {"data": {**RETIREMENT, **fields}}))
-            with self.subTest(fields=fields), self.assertRaises(ApiError) as failure:
-                self.client.get_instance_retirement("acct", ID)
-            self.assertEqual(failure.exception.code, "INVALID_RESPONSE")
-            self.assertFalse(failure.exception.uncertain)
+            with self.subTest(fields=fields):
+                with self.assertRaises(ApiError) as failure:
+                    self.client.get_instance_retirement("acct", ID)
+                self.assertEqual(failure.exception.code, "INVALID_RESPONSE")
+                self.assertFalse(failure.exception.uncertain)
 
     def test_binding(self):
         origin = "https://team.example.com"
@@ -231,8 +232,8 @@ class ClientTest(unittest.TestCase):
                             "cloud_account_id": "acct",
                             "allocation_id": ID,
                             "deployment_origin": origin,
-                            "console_url": origin + "/bind-team#" + ATTEMPT,
-                            "cloud_origin": "https://api.example.com",
+                            "console_url": "https://cloud.example.com/scoplen/instances/" + ID,
+                            "cloud_origin": "https://cloud.example.com",
                             "expires_at": OPERATION["created_at"],
                         }
                     },
@@ -244,7 +245,9 @@ class ClientTest(unittest.TestCase):
         )
         c = self.client
         self.assertIsNone(c.get_team_organization_binding("acct", ID))
-        self.assertEqual(c.start_team_organization_binding("acct", ID, "bind")["id"], ATTEMPT)
+        attempt = c.start_team_organization_binding("acct", ID, "bind")
+        self.assertEqual(attempt["id"], ATTEMPT)
+        self.assertEqual(attempt["console_url"], "https://cloud.example.com/scoplen/instances/" + ID)
         self.assertEqual(c.complete_team_organization_binding("acct", ID, ATTEMPT), {"status": "pending"})
         self.assertEqual(c.complete_team_organization_binding("acct", ID, ATTEMPT), binding)
         with self.assertRaises(ApiError) as failure:
@@ -261,27 +264,36 @@ class ClientTest(unittest.TestCase):
         )
 
     def test_unsafe_binding_link(self):
-        origin = "http://team.example.com"
-        self.replies.append(
-            (
-                201,
-                {
-                    "data": {
-                        "id": ATTEMPT,
-                        "cloud_account_id": "acct",
-                        "allocation_id": ID,
-                        "deployment_origin": origin,
-                        "console_url": origin + "/bind-team#" + ATTEMPT,
-                        "cloud_origin": "https://api.example.com",
-                        "expires_at": OPERATION["created_at"],
-                    }
-                },
-            )
-        )
-        with self.assertRaises(ApiError) as failure:
-            self.client.start_team_organization_binding("acct", ID, "bind")
-        self.assertTrue(failure.exception.uncertain)
-        self.assertEqual(failure.exception.code, "INVALID_RESPONSE")
+        cloud = "https://cloud.example.com"
+        origin = "https://team.example.com"
+        path = "/scoplen/instances/" + ID
+        attempt = {
+            "id": ATTEMPT,
+            "cloud_account_id": "acct",
+            "allocation_id": ID,
+            "deployment_origin": origin,
+            "cloud_origin": cloud,
+            "console_url": cloud + path,
+            "expires_at": OPERATION["created_at"],
+        }
+        invalid = [
+            {"console_url": origin + "/bind-team#" + ATTEMPT},
+            {"console_url": origin + path},
+            {"console_url": cloud + path + "#redirect"},
+            {"console_url": cloud + path[:-1] + "b"},
+            {"deployment_origin": "http://team.example.com"},
+            {"allocation_id": "ins_" + "b" * 32},
+            {"cloud_account_id": "another"},
+        ]
+        for bad_origin in ("http://127.0.0.1", "https://bad@host", cloud + "/redirect", cloud + ":99999"):
+            invalid.append({"cloud_origin": bad_origin, "console_url": bad_origin + path})
+        for fields in invalid:
+            self.replies.append((201, {"data": {**attempt, **fields}}))
+            with self.subTest(fields=fields):
+                with self.assertRaises(ApiError) as failure:
+                    self.client.start_team_organization_binding("acct", ID, "bind")
+                self.assertTrue(failure.exception.uncertain)
+                self.assertEqual(failure.exception.code, "INVALID_RESPONSE")
 
     def test_errors(self):
         self.replies.extend(
